@@ -89,7 +89,17 @@ If a motor runs backwards, invert its direction pin in the YAML and install agai
 2. Move each lever fully both ways until its LED turns green.
 3. Turn **Calibration mode** off. The four Hall min/max values are saved.
 
-A channel does nothing until its lever is calibrated. If you know the stock values (`minHall_A`, `maxHall_A` and so on), you can type them into the Hall fields instead.
+A channel does nothing until its lever is calibrated.
+
+### Reuse your factory calibration
+
+The stock firmware has no built-in calibration values. Each unit's values are saved in its own flash, so they are in [your backup](#1-back-up-the-stock-firmware). To read them, download [`tools/read_calibration.py`](tools/read_calibration.py) and run it on your computer:
+
+```sh
+python read_calibration.py s1plus_full_backup.bin
+```
+
+It prints the four Hall values and your preload force, and nothing else from the backup. Type them into the matching fields on the web page instead of using Calibration mode.
 
 ## Daily use
 
@@ -162,4 +172,5 @@ esptool --chip esp32s3 --port COM3 write-flash 0 s1plus_full_backup.bin
 |---|---|
 | `s1plus-local.yaml` | ESPHome device configuration |
 | `components/s1plus/` | Control logic, loaded as an external component |
+| `tools/read_calibration.py` | Reads your stock calibration from a flash backup |
 | `secrets.yaml.example` | Template for your secrets |
