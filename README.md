@@ -4,6 +4,9 @@ Replacement firmware for the InfinityFlow S1 Plus automatic filament loader. It 
 
 This is an unofficial project, reverse engineered from the stock firmware. It is not affiliated with or supported by InfinityFlow.
 
+> [!IMPORTANT]
+> **This code was made with help from Claude**, Anthropic's AI assistant. Claude helped reverse engineer the stock firmware and wrote the replacement code and this documentation. Review it before you rely on it.
+
 > [!WARNING]
 > **Not yet verified on hardware.** The configuration compiles with ESPHome 2026.12.2 and the control logic was checked in a PC simulation. Pins and behaviour come from reading the stock firmware. Flashing is at your own risk and may void your warranty. Back up the stock firmware first and follow the [first-run checks](#4-first-run-checks) before feeding filament into a printer.
 
