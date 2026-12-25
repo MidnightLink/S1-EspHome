@@ -32,14 +32,12 @@ esphome:
       - output.turn_off: step_a
       - output.turn_off: step_b
 
-# The repository is private, so this needs a GitHub token in secrets.yaml.
+# The control logic is pulled from this public repository at build time.
 external_components:
   - source:
       type: git
       url: https://github.com/MidnightLink/S1-EspHome
       ref: main
-      username: MidnightLink
-      password: !secret github_token
     components: [s1plus]
     refresh: 0s           # check for a newer version on every build
 
