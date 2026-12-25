@@ -1,0 +1,5 @@
+secrets.yaml
+.esphome/
+__pycache__/
+# never commit firmware dumps or flash backups (they hold Wi-Fi details and keys)
+*.bin

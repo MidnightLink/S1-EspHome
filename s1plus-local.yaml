@@ -1,0 +1,432 @@
+# InfinityFlow S1 Plus - local-only replacement firmware (ESPHome)
+# Only this file goes into Home Assistant. The control logic
+# (components/s1plus) is pulled from GitHub at build time.
+#
+# BEFORE FLASHING, back up the stock firmware and your calibration:
+#   esptool.py --chip esp32s3 get_security_info
+#   esptool.py --chip esp32s3 read_flash 0 ALL s1plus_full_backup.bin
+#
+# "Feeding enabled" is OFF on first boot. Follow the bring-up order before
+# turning it on: check driver versions, check the five filament sensors,
+# calibrate both levers, then enable with the filament tubes disconnected.
+
+substitutions:
+  # Stock firmware picks a board revision from the voltage on GPIO15 at boot.
+  #   GPIO15 NOT at 1.5-1.8 V -> newer board: keep these values.
+  #   GPIO15 at 1.5-1.8 V     -> older board: swap the two outlet pins and set
+  #                             has_common_sensor to "false".
+  outlet_a_pin: GPIO7
+  outlet_b_pin: GPIO6
+  has_common_sensor: "true"
+
+esphome:
+  name: s1plus-local
+  friendly_name: S1 Plus
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          id(tmc_setup).execute();
+  on_shutdown:
+    then:
+      - output.turn_off: step_a
+      - output.turn_off: step_b
+
+# The repository is private, so this needs a GitHub token in secrets.yaml.
+external_components:
+  - source:
+      type: git
+      url: https://github.com/MidnightLink/S1-EspHome
+      ref: main
+      username: MidnightLink
+      password: !secret github_token
+    components: [s1plus]
+    refresh: 0s           # check for a newer version on every build
+
+s1plus:
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 8MB          # matches the stock firmware
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+# Local link to Home Assistant over your LAN (no cloud involved).
+api:
+  reboot_timeout: 0s      # never reboot just because Home Assistant is away
+  encryption:
+    key: !secret s1plus_api_key
+
+ota:
+  - platform: esphome
+    password: !secret s1plus_ota_password
+    on_begin:
+      then:
+        - lambda: id(drivers_ready) = false;
+
+wifi:
+  reboot_timeout: 0s      # keep feeding if Wi-Fi drops
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "S1Plus Setup"
+    password: !secret s1plus_ap_password
+
+captive_portal:
+
+# ---- Web page served by the S1 itself: http://s1plus-local.local -------------
+web_server:
+  port: 80
+  version: 3
+  local: true          # page files are stored on the device, no internet needed
+  auth:
+    type: digest
+    username: admin
+    password: !secret s1plus_web_password
+  sorting_groups:
+    - {id: grp_control, name: "Controls", sorting_weight: 10}
+    - {id: grp_status, name: "Status", sorting_weight: 20}
+    - {id: grp_cal, name: "Calibration", sorting_weight: 30}
+    - {id: grp_diag, name: "Diagnostics", sorting_weight: 40}
+
+# ---- Motor drivers (TMC22xx over UART, 115200) ------------------------------
+uart:
+  - id: uart_a
+    tx_pin: GPIO13
+    rx_pin: GPIO12
+    baud_rate: 115200
+  - id: uart_b
+    tx_pin:
+      number: GPIO3
+      ignore_strapping_warning: true
+    rx_pin:
+      number: GPIO46
+      ignore_strapping_warning: true
+    baud_rate: 115200
+
+output:
+  # STEP pins. Channels 2 apart so each has its own LEDC timer/frequency.
+  - platform: ledc
+    id: step_a
+    pin: GPIO14
+    channel: 0
+    frequency: 2000Hz
+  - platform: ledc
+    id: step_b
+    pin: GPIO10
+    channel: 2
+    frequency: 2000Hz
+  - platform: gpio
+    id: dir_a          # forward = LOW
+    pin: GPIO21
+  - platform: gpio
+    id: dir_b          # forward = HIGH
+    pin: GPIO11
+
+# ---- Sensors -----------------------------------------------------------------
+sensor:
+  - platform: adc
+    id: hall_a
+    pin: GPIO5
+    attenuation: 12db
+    raw: true
+    update_interval: 10ms
+    internal: true
+  - platform: adc
+    id: hall_b
+    pin: GPIO4
+    attenuation: 12db
+    raw: true
+    update_interval: 10ms
+    internal: true
+  - platform: template
+    name: "Lever A (folded)"
+    web_server: {sorting_group_id: grp_diag}
+    accuracy_decimals: 0
+    update_interval: 500ms
+    lambda: return s1::fold(id(hall_a).state);
+  - platform: template
+    name: "Lever B (folded)"
+    web_server: {sorting_group_id: grp_diag}
+    accuracy_decimals: 0
+    update_interval: 500ms
+    lambda: return s1::fold(id(hall_b).state);
+  - platform: template
+    id: ver_a
+    name: "Driver A version"   # 33 = TMC2209, 32 = TMC2208, 0 = no reply
+    web_server: {sorting_group_id: grp_diag}
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: ver_b
+    name: "Driver B version"
+    web_server: {sorting_group_id: grp_diag}
+    accuracy_decimals: 0
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    name: "Status A"
+    web_server: {sorting_group_id: grp_status, sorting_weight: 1}
+    update_interval: 1s
+    lambda: 'return std::string(s1::status_for(s1::ch_a, id(feeding).state));'
+  - platform: template
+    name: "Status B"
+    web_server: {sorting_group_id: grp_status, sorting_weight: 2}
+    update_interval: 1s
+    lambda: 'return std::string(s1::status_for(s1::ch_b, id(feeding).state));'
+
+binary_sensor:
+  - platform: gpio
+    id: inlet_a
+    name: "Filament inlet A"
+    web_server: {sorting_group_id: grp_status}
+    pin: {number: GPIO47, mode: INPUT_PULLUP, inverted: true}
+    filters: [{delayed_on_off: 20ms}]
+  - platform: gpio
+    id: inlet_b
+    name: "Filament inlet B"
+    web_server: {sorting_group_id: grp_status}
+    pin: {number: GPIO9, mode: INPUT_PULLUP, inverted: true}
+    filters: [{delayed_on_off: 20ms}]
+  - platform: gpio
+    id: outlet_a
+    name: "Filament outlet A"
+    web_server: {sorting_group_id: grp_status}
+    pin: {number: "${outlet_a_pin}", mode: INPUT_PULLUP, inverted: true}
+    filters: [{delayed_on_off: 20ms}]
+  - platform: gpio
+    id: outlet_b
+    name: "Filament outlet B"
+    web_server: {sorting_group_id: grp_status}
+    pin: {number: "${outlet_b_pin}", mode: INPUT_PULLUP, inverted: true}
+    filters: [{delayed_on_off: 20ms}]
+  - platform: gpio
+    id: common_sensor
+    name: "Filament common outlet"
+    web_server: {sorting_group_id: grp_status}
+    pin: {number: GPIO15, mode: INPUT_PULLUP, inverted: true}
+    filters: [{delayed_on_off: 20ms}]
+  - platform: gpio
+    name: "Button"
+    web_server: {sorting_group_id: grp_diag}
+    pin: {number: GPIO8, mode: INPUT_PULLUP, inverted: true}
+    on_click:
+      min_length: 1s
+      max_length: 10s
+      then:
+        - button.press: clear_fault
+
+# ---- Status LEDs -------------------------------------------------------------
+light:
+  - platform: esp32_rmt_led_strip
+    id: led_a
+    pin: GPIO1
+    num_leds: 1
+    rmt_symbols: 96
+    chipset: WS2812
+    channel_colors: GRB
+    internal: true
+    gamma_correct: 1.0
+    default_transition_length: 0s
+  - platform: esp32_rmt_led_strip
+    id: led_b
+    pin: GPIO16
+    num_leds: 1
+    rmt_symbols: 96
+    chipset: WS2812
+    channel_colors: GRB
+    internal: true
+    gamma_correct: 1.0
+    default_transition_length: 0s
+
+# ---- Controls ----------------------------------------------------------------
+switch:
+  - platform: template
+    id: feeding
+    name: "Feeding enabled"
+    web_server: {sorting_group_id: grp_control, sorting_weight: 1}
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    id: calibrating
+    name: "Calibration mode"
+    web_server: {sorting_group_id: grp_cal, sorting_weight: 1}
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - lambda: |-
+          id(cal_min_a) = id(cal_min_b) = 4095;
+          id(cal_max_a) = id(cal_max_b) = 0;
+    on_turn_off:
+      - lambda: |-
+          // Move each lever fully both ways before switching this off
+          if (id(cal_max_a) - id(cal_min_a) >= s1::MIN_HALL_SPAN) {
+            id(min_a).make_call().set_value(id(cal_min_a)).perform();
+            id(max_a).make_call().set_value(id(cal_max_a)).perform();
+          } else ESP_LOGW("s1", "Lever A travel too small, not saved");
+          if (id(cal_max_b) - id(cal_min_b) >= s1::MIN_HALL_SPAN) {
+            id(min_b).make_call().set_value(id(cal_min_b)).perform();
+            id(max_b).make_call().set_value(id(cal_max_b)).perform();
+          } else ESP_LOGW("s1", "Lever B travel too small, not saved");
+
+button:
+  - platform: template
+    id: clear_fault
+    name: "Clear jam error"
+    web_server: {sorting_group_id: grp_control, sorting_weight: 3}
+    on_press:
+      - lambda: |-
+          s1::clear_fault(s1::ch_a);
+          s1::clear_fault(s1::ch_b);
+  - platform: template
+    name: "Re-read motor drivers"
+    web_server: {sorting_group_id: grp_diag}
+    on_press:
+      - script.execute: tmc_setup
+
+number:
+  - platform: template
+    id: force_level
+    name: "Preload force"
+    web_server: {sorting_group_id: grp_control, sorting_weight: 2}
+    unit_of_measurement: "%"
+    mode: slider
+    min_value: 25
+    max_value: 95
+    step: 5
+    initial_value: 50      # stock levels 1-4 = 25, 50, 75, 95
+    optimistic: true
+    restore_value: true
+  # Calibration. Stock NVS values (maxHall_A, minHall_A, ...) can be typed in.
+  - {platform: template, id: min_a, name: "Hall min A", web_server: {sorting_group_id: grp_cal, sorting_weight: 2}, min_value: 0, max_value: 2048, step: 1, initial_value: 0, optimistic: true, restore_value: true, entity_category: config}
+  - {platform: template, id: max_a, name: "Hall max A", web_server: {sorting_group_id: grp_cal, sorting_weight: 3}, min_value: 0, max_value: 2048, step: 1, initial_value: 0, optimistic: true, restore_value: true, entity_category: config}
+  - {platform: template, id: min_b, name: "Hall min B", web_server: {sorting_group_id: grp_cal, sorting_weight: 4}, min_value: 0, max_value: 2048, step: 1, initial_value: 0, optimistic: true, restore_value: true, entity_category: config}
+  - {platform: template, id: max_b, name: "Hall max B", web_server: {sorting_group_id: grp_cal, sorting_weight: 5}, min_value: 0, max_value: 2048, step: 1, initial_value: 0, optimistic: true, restore_value: true, entity_category: config}
+
+globals:
+  - {id: drivers_ready, type: bool, initial_value: "false"}
+  - {id: cal_min_a, type: int, initial_value: "4095"}
+  - {id: cal_min_b, type: int, initial_value: "4095"}
+  - {id: cal_max_a, type: int, initial_value: "0"}
+  - {id: cal_max_b, type: int, initial_value: "0"}
+
+script:
+  # Configure both drivers, leave them disabled, then read their version byte
+  - id: tmc_setup
+    then:
+      - lambda: id(drivers_ready) = false;   # motors pause while configuring
+      - delay: 200ms
+      - lambda: |-
+          for (auto *u : {id(uart_a), id(uart_b)}) {
+            const uint32_t regs[][2] = {{0x00, s1::GCONF_VAL}, {0x01, s1::GSTAT_CLEAR},
+                                        {0x10, s1::IHOLD_IRUN_VAL}, {0x6C, s1::CHOPCONF_OFF}};
+            for (auto &r : regs) {
+              uint8_t f[8];
+              s1::tmc_write_frame(f, r[0], r[1]);
+              u->write_array(f, 8);
+              u->flush();
+              delay(2);
+            }
+            uint8_t junk;
+            while (u->available()) u->read_byte(&junk);
+            uint8_t q[4] = {0x05, 0x00, 0x06, 0};   // read IOIN
+            q[3] = s1::tmc_crc(q, 3);
+            u->write_array(q, 4);
+            u->flush();
+          }
+      - delay: 50ms
+      - lambda: |-
+          auto version = [](esphome::uart::UARTComponent *u) -> int {
+            uint8_t buf[24]; int n = 0;
+            while (u->available() && n < 24) u->read_byte(&buf[n++]);
+            for (int i = 0; i + 8 <= n; i++)          // skip our own echo
+              if (buf[i] == 0x05 && buf[i + 1] == 0xFF && buf[i + 2] == 0x06 &&
+                  s1::tmc_crc(buf + i, 7) == buf[i + 7])
+                return buf[i + 3];
+            return 0;
+          };
+          id(ver_a).publish_state(version(id(uart_a)));
+          id(ver_b).publish_state(version(id(uart_b)));
+          ESP_LOGI("s1", "Driver versions A=%.0f B=%.0f", id(ver_a).state, id(ver_b).state);
+          id(drivers_ready) = true;
+
+# ---- Control loop ------------------------------------------------------------
+interval:
+  - interval: 10ms
+    then:
+      - lambda: |-
+          auto &a = s1::ch_a;
+          auto &b = s1::ch_b;
+          const uint32_t now = millis();
+          const bool cal = id(calibrating).state;
+
+          a.raw = id(hall_a).state;  b.raw = id(hall_b).state;
+          if (std::isnan(a.raw) || std::isnan(b.raw)) return;
+          a.inlet = id(inlet_a).state;    b.inlet = id(inlet_b).state;
+          a.outlet = id(outlet_a).state;  b.outlet = id(outlet_b).state;
+          a.hall_min = id(min_a).state;   a.hall_max = id(max_a).state;
+          b.hall_min = id(min_b).state;   b.hall_max = id(max_b).state;
+
+          if (cal) {
+            int xa = s1::fold(a.raw), xb = s1::fold(b.raw);
+            id(cal_min_a) = std::min(id(cal_min_a), xa);
+            id(cal_max_a) = std::max(id(cal_max_a), xa);
+            id(cal_min_b) = std::min(id(cal_min_b), xb);
+            id(cal_max_b) = std::max(id(cal_max_b), xb);
+          }
+
+          s1::tick(a, b, id(common_sensor).state, ${has_common_sensor},
+                   id(feeding).state && id(drivers_ready) && !cal,
+                   id(force_level).state / 100.0f, now);
+
+          static bool was_on[2] = {false, false};
+          static float last_hz[2] = {0, 0};
+          static int last_color[2] = {-1, -1};
+          s1::Channel *ch[2] = {&a, &b};
+          esphome::uart::UARTComponent *bus[2] = {id(uart_a), id(uart_b)};
+          esphome::ledc::LEDCOutput *step[2] = {id(step_a), id(step_b)};
+          esphome::light::LightState *led[2] = {id(led_a), id(led_b)};
+
+          // forward level: A = LOW, B = HIGH
+          if (a.forward) id(dir_a).turn_off(); else id(dir_a).turn_on();
+          if (b.forward) id(dir_b).turn_on(); else id(dir_b).turn_off();
+
+          for (int i = 0; i < 2; i++) {
+            if (ch[i]->driver_on != was_on[i]) {
+              was_on[i] = ch[i]->driver_on;
+              uint8_t f[8];
+              s1::tmc_write_frame(f, 0x6C, was_on[i] ? s1::CHOPCONF_ON : s1::CHOPCONF_OFF);
+              bus[i]->write_array(f, 8);
+            }
+            float hz = ch[i]->driver_on ? ch[i]->step_hz : 0;
+            if (hz == 0) {
+              if (last_hz[i] != 0) { step[i]->set_level(0); last_hz[i] = 0; }
+            } else if (std::fabs(hz - last_hz[i]) > 0.03f * hz) {
+              step[i]->update_frequency(hz);
+              step[i]->set_level(0.5);
+              last_hz[i] = hz;
+            }
+
+            int c = s1::color_for(*ch[i], cal, now);
+            if (cal) {   // green once that lever has enough travel
+              int span = i == 0 ? id(cal_max_a) - id(cal_min_a) : id(cal_max_b) - id(cal_min_b);
+              c = span >= s1::MIN_HALL_SPAN ? s1::GREEN : s1::WHITE;
+            }
+            if (c != last_color[i]) {
+              last_color[i] = c;
+              auto call = led[i]->make_call();
+              call.set_state(c != s1::OFF);
+              if (c != s1::OFF) {
+                call.set_brightness(150.0f / 255.0f);
+                call.set_rgb(c == s1::RED || c == s1::YELLOW || c == s1::WHITE,
+                             c == s1::GREEN || c == s1::YELLOW || c == s1::WHITE,
+                             c == s1::BLUE || c == s1::WHITE);
+              }
+              call.perform();
+            }
+          }
