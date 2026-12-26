@@ -33,6 +33,38 @@ constexpr uint32_t IHOLD_IRUN_VAL = 0x00011F01;  // IHOLD=1, IRUN=31
 constexpr uint32_t CHOPCONF_ON = 0x15000253;   // TOFF=3, 8 microsteps
 constexpr uint32_t CHOPCONF_OFF = 0x15001250;  // TOFF=0
 
+// ---- Driver status read-back -------------------------------------------------
+constexpr uint8_t REG_GSTAT = 0x01, REG_CHOPCONF = 0x6C, REG_DRV_STATUS = 0x6F;
+constexpr uint32_t GSTAT_DRV_ERR = 0x02;  // driver shut itself down
+constexpr uint32_t DRV_OT = 0x02;         // over temperature
+constexpr uint32_t DRV_SHORT = 0x3C;      // s2ga, s2gb, s2vsa, s2vsb
+
+inline void tmc_read_frame(uint8_t *f, uint8_t reg) {
+  f[0] = 0x05; f[1] = 0x00; f[2] = reg; f[3] = tmc_crc(f, 3);
+}
+// Find the driver's reply to a read, skipping our own echo on the one-wire bus
+inline bool tmc_parse_reply(const uint8_t *buf, int n, uint8_t reg, uint32_t &v) {
+  for (int i = 0; i + 8 <= n; i++) {
+    const uint8_t *f = buf + i;
+    if (f[0] == 0x05 && f[1] == 0xFF && f[2] == reg && tmc_crc(f, 7) == f[7]) {
+      v = uint32_t(f[3]) << 24 | uint32_t(f[4]) << 16 | uint32_t(f[5]) << 8 | f[6];
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---- Short-circuit recovery --------------------------------------------------
+constexpr uint32_t DRIVER_POLL_MS = 100;    // same interval as stock
+constexpr uint32_t RECOVER_MS = 100;        // how long the driver stays off
+constexpr int SHORT_RETRIES = 3;            // then give up until cleared by hand
+constexpr uint32_t SHORT_WINDOW_MS = 60000;
+
+// ---- Startup extruder check (values from the stock firmware) -----------------
+constexpr float PROBE_STEP_HZ = 5000.0f;
+constexpr uint32_t PROBE_US = 100000;       // 500 steps
+constexpr float PROBE_RISE = 400.0f;        // lever movement that means "blocked"
+
 // ---- Constants from the stock firmware ---------------------------------------
 constexpr float LOAD_STEP_HZ = 2000.0f;
 constexpr uint32_t LOAD_MS = 2000;
@@ -57,6 +89,10 @@ struct Channel {
   uint32_t load_t0 = 0, idle_t0 = 0, jam_t0 = 0, runout_t0 = 0, hold_t0 = 0;
   bool jam_timing = false, runout_timing = false, wake_pending = false;
   bool pushed_back = false, hold_pending = false;
+  // driver protection
+  bool recovering = false, driver_fault = false;
+  int short_count = 0;
+  uint32_t short_t0 = 0, recover_t0 = 0;
   // outputs
   float step_hz = 0;
   bool forward = true, driver_on = false;
@@ -127,6 +163,7 @@ inline bool jammed(Channel &c, float pct, uint32_t now) {
 }
 
 inline void run_load(Channel &c, uint32_t now) {
+  if (c.driver_fault) { c.loading = false; stop_motor(c); return; }
   if (c.active) return;
   if (!c.loaded && !c.loading && c.inlet) {
     c.loading = true; c.load_t0 = now;
@@ -195,6 +232,54 @@ inline void run_active(Channel &c, bool common, bool has_common, float force,
   }
 }
 
+inline void activate(Channel &c) {
+  c.active = true; c.loading = false; c.loaded = c.inlet;
+  c.state = ENTRY; c.filt = 0;
+  reset_follow(c);
+}
+
+// Call once after power-up. Like stock, filament already sitting at an inlet
+// counts as loaded, so it is not pushed forward again.
+inline void boot_inlets(Channel &a, Channel &b) {
+  if (a.inlet) a.loaded = true;
+  if (b.inlet) b.loaded = true;
+}
+
+// Which filament is already in the extruder? Same decisions as stock.
+//   PICK_NORMAL  nothing special: channel A goes first if both are ready
+//   PICK_B       the switches show B is through
+//   PICK_PROBE_B can't tell: push B and see whether its lever backs up
+enum StartPick { PICK_NORMAL, PICK_B, PICK_PROBE_B };
+inline StartPick start_pick(const Channel &a, const Channel &b, bool common,
+                            bool has_common) {
+  if (!a.inlet) return PICK_NORMAL;
+  bool b_through = b.outlet && (!has_common || common);
+  if (!((b.inlet && !a.outlet) || b.outlet)) return PICK_NORMAL;
+  if (b.inlet) return b_through ? PICK_B : PICK_PROBE_B;
+  return b_through ? PICK_PROBE_B : PICK_NORMAL;
+}
+
+// What to do with a DRV_STATUS value read after the driver flagged an error
+enum DriverAction { DRV_WAIT, DRV_CLEAR_FLAGS, DRV_RECOVER, DRV_FAULT };
+inline DriverAction driver_report(Channel &c, uint32_t drv_status, uint32_t now) {
+  if (drv_status & DRV_SHORT) {
+    if (c.short_count == 0 || now - c.short_t0 > SHORT_WINDOW_MS) {
+      c.short_count = 0; c.short_t0 = now;
+    }
+    if (++c.short_count > SHORT_RETRIES) { c.driver_fault = true; return DRV_FAULT; }
+    c.recovering = true; c.recover_t0 = now;
+    return DRV_RECOVER;   // driver_on drops, which writes TOFF=0 and unlatches it
+  }
+  if (drv_status & DRV_OT) return DRV_WAIT;   // restarts by itself once cool
+  return DRV_CLEAR_FLAGS;
+}
+// True once, when the driver has been off long enough to clear its flags
+inline bool recovery_due(Channel &c, uint32_t now) {
+  if (!c.recovering || now - c.recover_t0 < RECOVER_MS) return false;
+  c.recovering = false;
+  return true;
+}
+
 // Call every ~10 ms. enabled=false stops both motors.
 inline void tick(Channel &a, Channel &b, bool common, bool has_common,
                  bool enabled, float force, uint32_t now) {
@@ -205,6 +290,7 @@ inline void tick(Channel &a, Channel &b, bool common, bool has_common,
       c->driver_on = c->loading = c->active = false;
       c->state = ENTRY; c->filt = 0;
       reset_follow(*c);
+      if (!c->inlet) c->loaded = false;
     }
     return;
   }
@@ -216,17 +302,21 @@ inline void tick(Channel &a, Channel &b, bool common, bool has_common,
   for (auto *c : ch) {
     if (a.active || b.active) break;
     if (c->loaded && ((c->inlet && !a.outlet && !b.outlet) || c->outlet)) {
-      c->active = true; c->state = ENTRY; c->filt = 0;
-      reset_follow(*c);
+      activate(*c);
     }
   }
   for (auto *c : ch) {
     if (c->active) run_active(*c, common, has_common, force, now);
     c->driver_on = c->loading || (c->active && c->state != WAIT_CLEAR && c->state != FAULT);
+    if (c->recovering || c->driver_fault) { c->driver_on = false; stop_motor(*c); }
   }
 }
 
 inline void clear_fault(Channel &c) {
+  if (c.driver_fault) {
+    c.driver_fault = false; c.short_count = 0;
+    c.recovering = true; c.recover_t0 = 0;
+  }
   if (c.state != FAULT) return;
   c.state = ENTRY; c.active = false; c.filt = 0;
   reset_follow(c);
@@ -234,6 +324,7 @@ inline void clear_fault(Channel &c) {
 
 inline const char *status_for(const Channel &c, bool enabled) {
   if (!c.calibrated()) return "Needs calibration";
+  if (c.driver_fault) return "Driver fault";
   if (c.state == FAULT) return "Jam error";
   if (!enabled) return "Feeding off";
   if (c.sleeping) return "Sleep";
@@ -254,7 +345,7 @@ inline Channel ch_a, ch_b;
 inline Color color_for(const Channel &c, bool calibrating, uint32_t now) {
   if (calibrating) return c.calibrated() ? GREEN : WHITE;
   if (!c.calibrated()) return WHITE;
-  if (c.state == FAULT) return (now / 500) % 2 ? OFF : RED;
+  if (c.driver_fault || c.state == FAULT) return (now / 500) % 2 ? OFF : RED;
   if (c.sleeping) return BLUE;
   if (c.active) return GREEN;
   if (c.loading || c.loaded) return YELLOW;

@@ -36,7 +36,7 @@ esphome:
 external_components:
   - source:
       type: git
-      url: https://github.com/MidnightLink/S1-EspHome
+      url: https://github.com/MidnightLink/S1Plus_ESPHome
       ref: main
     components: [s1plus]
     refresh: 0s           # check for a newer version on every build
@@ -275,7 +275,7 @@ switch:
 button:
   - platform: template
     id: clear_fault
-    name: "Clear jam error"
+    name: "Clear errors"
     web_server: {sorting_group_id: grp_control, sorting_weight: 3}
     on_press:
       - lambda: |-
@@ -378,15 +378,66 @@ interval:
             id(cal_max_b) = std::max(id(cal_max_b), xb);
           }
 
-          s1::tick(a, b, id(common_sensor).state, ${has_common_sensor},
-                   id(feeding).state && id(drivers_ready) && !cal,
+          esphome::uart::UARTComponent *bus[2] = {id(uart_a), id(uart_b)};
+          auto send = [&](int i, uint8_t reg, uint32_t value) {
+            uint8_t f[8];
+            s1::tmc_write_frame(f, reg, value);
+            bus[i]->write_array(f, 8);
+          };
+
+          static bool booted = false, was_enabled = false;
+          if (!booted && id(drivers_ready)) {
+            booted = true;
+            s1::boot_inlets(a, b);
+          }
+          const bool enabled = id(feeding).state && id(drivers_ready) && !cal;
+
+          // Extruder check: at power-up, and whenever feeding is switched on
+          if (enabled && !was_enabled && !a.active && !b.active &&
+              b.calibrated() && !b.driver_fault) {
+            auto pick = s1::start_pick(a, b, id(common_sensor).state, ${has_common_sensor});
+            if (pick == s1::PICK_PROBE_B) {
+              // Push B for 500 steps. If its lever backs up, B is in the extruder;
+              // otherwise wind the same distance back.
+              const float start = s1::fold(id(hall_b).sample());
+              send(1, s1::REG_CHOPCONF, s1::CHOPCONF_ON);
+              bus[1]->flush();
+              id(dir_b).turn_on();                    // forward
+              delay(2);
+              id(step_b).update_frequency(s1::PROBE_STEP_HZ);
+              bool blocked = false;
+              const uint32_t t0 = micros();
+              id(step_b).set_level(0.5);
+              while (!blocked && micros() - t0 < s1::PROBE_US) {
+                delayMicroseconds(1000);
+                blocked = s1::fold(id(hall_b).sample()) - start > s1::PROBE_RISE;
+              }
+              id(step_b).set_level(0);
+              const uint32_t ran = micros() - t0;
+              if (blocked) {
+                pick = s1::PICK_B;
+              } else {
+                id(dir_b).turn_off();                 // back
+                delay(2);
+                const uint32_t t1 = micros();
+                id(step_b).set_level(0.5);
+                while (micros() - t1 < ran) delayMicroseconds(100);
+                id(step_b).set_level(0);
+                send(1, s1::REG_CHOPCONF, s1::CHOPCONF_OFF);
+              }
+              ESP_LOGI("s1", "Extruder check: filament B is %s", blocked ? "loaded" : "not loaded");
+            }
+            if (pick == s1::PICK_B) s1::activate(b);
+          }
+          was_enabled = enabled;
+
+          s1::tick(a, b, id(common_sensor).state, ${has_common_sensor}, enabled,
                    id(force_level).state / 100.0f, now);
 
           static bool was_on[2] = {false, false};
           static float last_hz[2] = {0, 0};
           static int last_color[2] = {-1, -1};
           s1::Channel *ch[2] = {&a, &b};
-          esphome::uart::UARTComponent *bus[2] = {id(uart_a), id(uart_b)};
           esphome::ledc::LEDCOutput *step[2] = {id(step_a), id(step_b)};
           esphome::light::LightState *led[2] = {id(led_a), id(led_b)};
 
@@ -394,13 +445,63 @@ interval:
           if (a.forward) id(dir_a).turn_off(); else id(dir_a).turn_on();
           if (b.forward) id(dir_b).turn_on(); else id(dir_b).turn_off();
 
+          // Driver health: every 100 ms ask each driver whether it shut itself down
+          static uint8_t pending[2] = {0, 0};    // register we are waiting for
+          static uint32_t poll_t0 = 0;
+          const bool poll = now - poll_t0 >= s1::DRIVER_POLL_MS;
+          if (poll) poll_t0 = now;
+          auto query = [&](int i, uint8_t reg) {
+            uint8_t junk, q[4];
+            while (bus[i]->available()) bus[i]->read_byte(&junk);
+            s1::tmc_read_frame(q, reg);
+            bus[i]->write_array(q, 4);
+            pending[i] = reg;
+          };
+
           for (int i = 0; i < 2; i++) {
+            bool wrote = false;
             if (ch[i]->driver_on != was_on[i]) {
               was_on[i] = ch[i]->driver_on;
-              uint8_t f[8];
-              s1::tmc_write_frame(f, 0x6C, was_on[i] ? s1::CHOPCONF_ON : s1::CHOPCONF_OFF);
-              bus[i]->write_array(f, 8);
+              send(i, s1::REG_CHOPCONF, was_on[i] ? s1::CHOPCONF_ON : s1::CHOPCONF_OFF);
+              wrote = true;
             }
+            if (s1::recovery_due(*ch[i], now)) {
+              send(i, s1::REG_GSTAT, s1::GSTAT_CLEAR);
+              wrote = true;
+            }
+            const uint8_t reg = pending[i];
+            pending[i] = 0;
+            if (reg && !wrote) {
+              uint8_t buf[32];
+              int n = 0;
+              while (bus[i]->available() && n < 32) bus[i]->read_byte(&buf[n++]);
+              uint32_t v;
+              if (s1::tmc_parse_reply(buf, n, reg, v)) {
+                if (reg == s1::REG_GSTAT && (v & s1::GSTAT_DRV_ERR)) {
+                  query(i, s1::REG_DRV_STATUS);
+                  wrote = true;
+                } else if (reg == s1::REG_DRV_STATUS) {
+                  switch (s1::driver_report(*ch[i], v, now)) {
+                    case s1::DRV_RECOVER:
+                      ESP_LOGW("s1", "Driver %c short circuit, restarting it (try %d)",
+                               'A' + i, ch[i]->short_count);
+                      break;
+                    case s1::DRV_FAULT:
+                      ESP_LOGE("s1", "Driver %c keeps shorting. Check the motor and wiring.",
+                               'A' + i);
+                      break;
+                    case s1::DRV_CLEAR_FLAGS:
+                      send(i, s1::REG_GSTAT, s1::GSTAT_CLEAR);
+                      wrote = true;
+                      break;
+                    default:
+                      break;
+                  }
+                }
+              }
+            }
+            if (poll && !wrote && id(drivers_ready) && !ch[i]->recovering && !ch[i]->driver_fault)
+              query(i, s1::REG_GSTAT);
             float hz = ch[i]->driver_on ? ch[i]->step_hz : 0;
             if (hz == 0) {
               if (last_hz[i] != 0) { step[i]->set_level(0); last_hz[i] = 0; }

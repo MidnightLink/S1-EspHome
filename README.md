@@ -16,6 +16,8 @@ This is an unofficial project, reverse engineered from the stock firmware. It is
 - Adjustable preload force
 - Web page on the device and native Home Assistant integration, kept in sync
 - Lever calibration, jam detection and status LEDs
+- Restarts a motor driver after a short circuit
+- Works out which filament is already in the extruder
 - Keeps feeding if Home Assistant or Wi-Fi drops
 
 ## What you need
@@ -78,6 +80,8 @@ If the S1 can't join your Wi-Fi, it starts a hotspot called **S1Plus Setup**. Co
 3. **Calibration.** Follow [Calibration](#calibration).
 4. **Motors.** With the output tubes disconnected, turn on **Feeding enabled** and insert filament into one inlet. The motor should pull it forward for 2 seconds. Then check the other channel.
 
+If both inlets already hold filament, motor B may move briefly when you turn feeding on. That is the [startup check](#startup-check).
+
 If a motor runs backwards, invert its direction pin in the YAML and install again:
 
 ```yaml
@@ -119,9 +123,18 @@ Open `http://s1plus-local.local` (or the S1's IP address) and log in as `admin` 
 | White | Needs calibration |
 | Blinking red | Jam error |
 
-**Jam error** means the lever stayed slack for 125 seconds. Fix the cause, then press **Clear jam error** or hold the S1's button for 1 to 10 seconds.
+**Jam error** means the lever stayed slack for 125 seconds. Fix the cause, then press **Clear errors** or hold the S1's button for 1 to 10 seconds.
 
-After a restart, a channel with filament at its inlet feeds forward for 2 seconds once feeding is enabled.
+**Driver fault** means a motor driver reported a short circuit and still did after three restarts within a minute. Unplug the S1 and check that motor and its wiring, then power it up again. **Clear errors** also resets the fault.
+
+### Startup check
+
+At power-up, filament already at an inlet counts as loaded. When feeding is switched on, including at power-up, the S1 may need to work out which filament is in the extruder. It uses the outlet switches first. If they can't tell, it pushes filament B forward 500 motor steps and watches the lever:
+
+- **Lever backs up:** B is in the extruder and stays active.
+- **Lever doesn't move:** the motor winds B back, and channel A is used.
+
+The check runs only when filament is at inlet A and B's lever is calibrated.
 
 ## Board revisions
 
@@ -155,8 +168,8 @@ Shared: GPIO15 is the common outlet switch and board detect, and GPIO8 is the bu
 ## Differences from stock
 
 - No cloud, hub or app connection
-- No automatic recovery from a motor driver short circuit
-- No startup motor test to find which filament is already in the extruder. If both are loaded and the switches can't tell, channel A is picked.
+- Short-circuit recovery follows the driver's datasheet (turn the driver off, clear the flag, turn it on) and gives up after three tries. The stock code polls the drivers at the same rate, but as compiled it rarely acts on a short.
+- The startup check also runs each time you switch feeding on, which stock has no equivalent of
 - Loop timing may differ, so following could feel slightly different
 
 ## Updating
